@@ -1,114 +1,18 @@
 diff --git a/client/grpc/dialer.go b/client/grpc/dialer.go
-index 9a6bc067..37a19d2c 100644
+index 9a6bc067..e666328e 100644
 --- a/client/grpc/dialer.go
 +++ b/client/grpc/dialer.go
-@@ -5,19 +5,33 @@ import (
- 	"crypto/tls"
- 	"crypto/x509"
- 	"fmt"
-+	"net"
-+	"net/http"
-+	"os"
- 	"runtime"
- 	"time"
- 
- 	"github.com/cenkalti/backoff/v4"
-+	"github.com/coder/websocket"
- 	log "github.com/sirupsen/logrus"
- 	"google.golang.org/grpc"
-+	grpcbackoff "google.golang.org/grpc/backoff"
- 	"google.golang.org/grpc/credentials"
- 	"google.golang.org/grpc/credentials/insecure"
- 	"google.golang.org/grpc/keepalive"
- 
-+	nbnet "github.com/netbirdio/netbird/client/net"
- 	"github.com/netbirdio/netbird/util/embeddedroots"
-+	"github.com/netbirdio/netbird/util/wsproxy"
- )
- 
-+// reconnectParams keeps gRPC's defaults except the wait: its 120 s leaves a client waiting long after a sleeping server
-+// wakes. WithConnectParams replaces the dial time too; without MinConnectTimeout a dial gets only the backoff, 1 s at first.
-+var reconnectParams = grpc.ConnectParams{
-+	Backoff:           grpcbackoff.Config{BaseDelay: time.Second, Multiplier: 1.6, Jitter: 0.2, MaxDelay: 30 * time.Second},
-+	MinConnectTimeout: 20 * time.Second,
-+}
-+
- // Backoff returns a backoff configuration for gRPC calls
- func Backoff(ctx context.Context) backoff.BackOff {
- 	b := backoff.NewExponentialBackOff()
-@@ -54,8 +68,22 @@ func CreateConnection(ctx context.Context, addr string, tlsEnabled bool, compone
+@@ -54,8 +54,10 @@ func CreateConnection(ctx context.Context, addr string, tlsEnabled bool, compone
  			Time:    30 * time.Second,
  			Timeout: 10 * time.Second,
  		}),
 +		grpc.WithConnectParams(reconnectParams),
  	}
  	opts = append(opts, extraOpts...)
-+	// Through a proxy that does not pass HTTP/2 to the server, carry gRPC inside the server's WebSocket wrapper.
-+	// Appended last because gRPC uses the last context dialer; the WebSocket's TLS replaces gRPC's own.
-+	// It takes over the sweeper's job too, which WithSweeper's dialer (now overridden) would have done.
-+	if os.Getenv("NB_GRPC_WEBSOCKET") == "true" && runtime.GOOS != "js" {
-+		opts[0] = grpc.WithTransportCredentials(insecure.NewCredentials())
-+		dialer := webSocketDialer(tlsEnabled, component)
-+		for _, o := range extraOpts {
-+			if so, ok := o.(sweeperOption); ok {
-+				dialer = sweptDialer(so.sweeper, dialer)
-+			}
-+		}
-+		opts = append(opts, grpc.WithContextDialer(dialer))
-+	}
++	opts = withWebSocket(opts, extraOpts, tlsEnabled, component)
  
  	conn, err := grpc.DialContext(connCtx, addr, opts...)
  	if err != nil {
-@@ -64,3 +92,49 @@ func CreateConnection(ctx context.Context, addr string, tlsEnabled bool, compone
- 
- 	return conn, nil
- }
-+
-+// sweeperOption is the dial option WithSweeper returns; it carries the sweeper so CreateConnection can find it.
-+type sweeperOption struct {
-+	grpc.DialOption
-+	sweeper Sweeper
-+}
-+
-+func webSocketDialer(tlsEnabled bool, component string) func(context.Context, string) (net.Conn, error) {
-+	scheme := "ws"
-+	if tlsEnabled {
-+		scheme = "wss"
-+	}
-+	certPool, err := x509.SystemCertPool()
-+	if err != nil || certPool == nil {
-+		certPool = embeddedroots.Get()
-+	}
-+	// nbnet's dialer protects the socket on Android, so the control connection never runs inside the tunnel it controls.
-+	nbDialer := nbnet.NewDialer()
-+	httpClient := &http.Client{Transport: &http.Transport{
-+		DialContext:     nbDialer.DialContext,
-+		TLSClientConfig: &tls.Config{RootCAs: certPool},
-+	}}
-+	return func(ctx context.Context, addr string) (net.Conn, error) {
-+		c, _, err := websocket.Dial(ctx, scheme+"://"+addr+wsproxy.ProxyPath+component, &websocket.DialOptions{HTTPClient: httpClient})
-+		if err != nil {
-+			return nil, fmt.Errorf("websocket dial: %w", err)
-+		}
-+		c.SetReadLimit(-1)
-+		log.Infof("gRPC to %s goes through a WebSocket", addr)
-+		// The connection outlives the dial's 30 s timeout context.
-+		return websocket.NetConn(context.Background(), c, websocket.MessageBinary), nil
-+	}
-+}
-+
-+// sweptDialer registers dial's connections and dials with the sweeper, for the TCP dialer and the WebSocket one.
-+func sweptDialer(sweeper Sweeper, dial func(context.Context, string) (net.Conn, error)) func(context.Context, string) (net.Conn, error) {
-+	return func(ctx context.Context, addr string) (net.Conn, error) {
-+		d := sweeper.StartDial(ctx)
-+		defer d.Release()
-+		conn, err := dial(d.Ctx(), addr)
-+		if err != nil {
-+			return nil, err
-+		}
-+		return d.WrapConn(conn)
-+	}
-+}
 diff --git a/client/grpc/dialer_generic.go b/client/grpc/dialer_generic.go
 index 72b3538b..b5e5599f 100644
 --- a/client/grpc/dialer_generic.go

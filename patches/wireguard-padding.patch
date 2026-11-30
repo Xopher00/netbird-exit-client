@@ -6,25 +6,48 @@ index e460293..828c27c 100644
  wireguard-go
 +maybenot-ffi/target/
 +maybenot-ffi/lib/
+diff --git a/device/config.go b/device/config.go
+index f764dba..204545e 100644
+--- a/device/config.go
++++ b/device/config.go
+@@ -72,6 +72,7 @@ func (device *Device) ConfigurePeer(pk NoisePublicKey, cfg PeerConfig) error {
+ 		}
+ 	}
+ 	state.handlePostConfig()
++	state.Peer.padFromEnv()
+ 	return nil
+ }
+ 
+@@ -160,11 +161,13 @@ func (peer *Peer) AllowedIPs() []netip.Prefix {
+ }
+ 
+ func (peer *Peer) RxBytes() uint64 {
+-	return peer.rxBytes.Load()
++	pad := peer.paddingRx.Load()
++	return peer.rxBytes.Load() - pad
+ }
+ 
+ func (peer *Peer) TxBytes() uint64 {
+-	return peer.txBytes.Load()
++	pad := peer.paddingTx.Load()
++	return peer.txBytes.Load() - pad
+ }
+ 
+ func (peer *Peer) LastHandshake() time.Time {
 diff --git a/device/peer.go b/device/peer.go
-index 1714589..a27ab44 100644
+index 1714589..6a09ad2 100644
 --- a/device/peer.go
 +++ b/device/peer.go
-@@ -58,6 +58,13 @@ type Peer struct {
+@@ -58,6 +58,8 @@ type Peer struct {
  	cookieGenerator             CookieGenerator
  	trieEntries                 list.List
  	persistentKeepaliveInterval atomic.Uint32
 +
-+	daita           atomic.Pointer[Daita]
-+	outboundPackets atomic.Int32
-+	replacedPackets atomic.Int32
-+	// Wire bytes of dummy packets, inside txBytes and rxBytes; NetBird subtracts them to count real traffic.
-+	paddingTx atomic.Uint64
-+	paddingRx atomic.Uint64
++	peerDaita // padding (daita_peer.go)
  }
  
  func (device *Device) NewPeer(pk NoisePublicKey) (*Peer, error) {
-@@ -237,6 +244,7 @@ func (peer *Peer) ZeroAndFlushAll() {
+@@ -237,6 +239,7 @@ func (peer *Peer) ZeroAndFlushAll() {
  	handshake.mutex.Unlock()
  
  	peer.FlushStagedPackets()
@@ -32,7 +55,7 @@ index 1714589..a27ab44 100644
  }
  
  func (peer *Peer) ExpireCurrentKeypairs() {
-@@ -268,6 +276,7 @@ func (peer *Peer) Stop() {
+@@ -268,6 +271,7 @@ func (peer *Peer) Stop() {
  
  	peer.device.log.Verbosef("%v - Stopping", peer)
  
@@ -41,115 +64,75 @@ index 1714589..a27ab44 100644
  	// Signal that RoutineSequentialSender and RoutineSequentialReceiver should exit.
  	peer.queue.inbound.c <- nil
 diff --git a/device/pools.go b/device/pools.go
-index f70e8c6..d77d4c0 100644
+index f70e8c6..eac7a6d 100644
 --- a/device/pools.go
 +++ b/device/pools.go
-@@ -177,6 +177,9 @@ func (device *Device) TryGetOutboundElement() (*QueueOutboundElement, bool) {
+@@ -177,6 +177,7 @@ func (device *Device) TryGetOutboundElement() (*QueueOutboundElement, bool) {
  }
  
  func (device *Device) PutOutboundElement(elem *QueueOutboundElement) {
-+	if elem.countedFor != nil {
-+		elem.countedFor.outboundDone()
-+	}
++	elem.outboundDone()
  	elem.clearPointers()
  	device.pool.outboundElements.Put(elem)
  }
 diff --git a/device/receive.go b/device/receive.go
-index ece6086..3c19974 100644
+index ece6086..6bd485c 100644
 --- a/device/receive.go
 +++ b/device/receive.go
-@@ -221,6 +221,11 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
+@@ -221,6 +221,7 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
  		}
  		for peer, elemsContainer := range elemsByPeer {
  			if peer.isRunning.Load() {
-+				if daita := peer.getDaita(); daita != nil {
-+					for range elemsContainer.elems {
-+						daita.Event(peer, TunnelReceived, 0)
-+					}
-+				}
++				peer.daitaReceived(len(elemsContainer.elems))
  				peer.queue.inbound.c <- elemsContainer
  				device.queue.decryption.c <- elemsContainer
  			} else {
-@@ -444,6 +449,7 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
- 		validTailPacket := -1
- 		dataPacketReceived := false
- 		rxBytesLen := uint64(0)
-+		paddingLen := uint64(0)
- 		for i, elem := range elemsContainer.elems {
- 			if elem.packet == nil {
- 				// decryption failed
-@@ -468,6 +474,16 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
+@@ -468,6 +469,10 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
  			}
  			dataPacketReceived = true
  
-+			daita := peer.getDaita()
-+			if elem.packet[0] == DaitaPaddingMarker {
-+				paddingLen += uint64(len(elem.packet) + MinMessageSize)
-+				if daita != nil && len(elem.packet) >= int(DaitaHeaderLen) &&
-+					int(binary.BigEndian.Uint16(elem.packet[DaitaOffsetTotalLength:DaitaOffsetTotalLength+2])) <= len(elem.packet) {
-+					daita.Event(peer, PaddingReceived, 0)
-+				}
++			if peer.daitaDummyReceived(elem.packet) {
 +				continue
 +			}
 +
  			switch elem.packet[0] >> 4 {
  			case 4:
  				if len(elem.packet) < ipv4.HeaderLen {
-@@ -507,10 +523,15 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
+@@ -507,10 +512,12 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
  				continue
  			}
  
-+			if daita != nil {
-+				daita.Event(peer, NormalReceived, 0)
-+			}
++			peer.daitaEvent(NormalReceived)
  			bufs = append(bufs, elem.buffer[:MessageTransportOffsetContent+len(elem.packet)])
  		}
  
-+		// After rxBytes: a reader that loads paddingRx first then never sees dummies the total does not hold yet.
  		peer.rxBytes.Add(rxBytesLen)
-+		peer.paddingRx.Add(paddingLen)
++		peer.daitaRxCounted()
  		if validTailPacket >= 0 {
  			peer.SetEndpointFromPacket(elemsContainer.elems[validTailPacket].endpoint)
  			peer.keepKeyFreshReceiving()
 diff --git a/device/send.go b/device/send.go
-index 9b22d70..6abe7d4 100644
+index 9b22d70..b2701d7 100644
 --- a/device/send.go
 +++ b/device/send.go
-@@ -51,6 +51,9 @@ type QueueOutboundElement struct {
+@@ -51,6 +51,8 @@ type QueueOutboundElement struct {
  	nonce   uint64                // nonce for encryption
  	keypair *Keypair              // keypair for encryption
  	peer    *Peer                 // related peer
 +
-+	countedFor   *Peer // set while the packet counts in countedFor's replaceable packets
-+	padding      bool  // a dummy packet, whose wire bytes go to the peer's paddingTx once sent
++	elemDaita // padding (daita_peer.go)
  }
  
  type QueueOutboundElementsContainer struct {
-@@ -62,6 +65,7 @@ func (device *Device) NewOutboundElement() *QueueOutboundElement {
- 	elem := device.GetOutboundElement()
- 	elem.buffer = device.GetMessageBuffer()
- 	elem.nonce = 0
-+	elem.padding = false
- 	// keypair and peer were cleared (if necessary) by clearPointers.
- 	return elem
- }
-@@ -80,6 +84,7 @@ func (device *Device) TryNewOutboundElement() (*QueueOutboundElement, bool) {
- 	}
- 	elem.buffer = buffer
- 	elem.nonce = 0
-+	elem.padding = false
- 	// keypair and peer were cleared (if necessary) by clearPointers.
- 	return elem, true
- }
-@@ -112,6 +117,7 @@ func (elem *QueueOutboundElement) clearPointers() {
+@@ -112,6 +114,7 @@ func (elem *QueueOutboundElement) clearPointers() {
  	elem.packet = nil
  	elem.keypair = nil
  	elem.peer = nil
-+	elem.countedFor = nil
++	elem.elemDaita = elemDaita{}
  }
  
  /* Queues a keepalive if no packets are queued for peer.
-@@ -148,6 +154,7 @@ func (peer *Peer) stageKeepalive() {
+@@ -148,6 +151,7 @@ func (peer *Peer) stageKeepalive() {
  		peer.device.log.Verbosef("%v - Skipping keepalive, buffer pool exhausted", peer)
  		return
  	}
@@ -157,39 +140,22 @@ index 9b22d70..6abe7d4 100644
  	elemsContainer.elems = append(elemsContainer.elems, elem)
  	select {
  	case peer.queue.staged <- elemsContainer:
-@@ -380,8 +387,20 @@ func (device *Device) RoutineReadFromTUN() {
+@@ -380,8 +384,10 @@ func (device *Device) RoutineReadFromTUN() {
  
  		for peer, elemsForPeer := range elemsByPeer {
  			if peer.isRunning.Load() {
-+				n := len(elemsForPeer.elems)
-+				if daita := peer.getDaita(); daita != nil {
-+					for _, elem := range elemsForPeer.elems {
-+						peer.countOutbound(elem)
-+						daita.RecordSize(len(elem.packet))
-+					}
-+				}
++				n := peer.daitaSending(elemsForPeer.elems)
  				peer.StagePackets(elemsForPeer)
  				peer.SendStagedPackets()
-+				if daita := peer.getDaita(); daita != nil {
-+					for range n {
-+						daita.Event(peer, NormalSent, 0)
-+					}
-+				}
++				peer.daitaSent(n)
  			} else {
  				for _, elem := range elemsForPeer.elems {
  					device.PutMessageBuffer(elem.buffer)
-@@ -675,6 +694,14 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
+@@ -675,6 +681,7 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
  		if dataSent {
  			peer.timersDataSent()
  		}
-+		if daita := peer.getDaita(); daita != nil && err == nil {
-+			for _, elem := range elemsContainer.elems {
-+				daita.Event(peer, TunnelSent, 0)
-+				if elem.padding {
-+					peer.paddingTx.Add(uint64(len(elem.packet)))
-+				}
-+			}
-+		}
++		peer.daitaTunnelSent(elemsContainer.elems, err)
  		for _, elem := range elemsContainer.elems {
  			device.PutMessageBuffer(elem.buffer)
  			device.PutOutboundElement(elem)

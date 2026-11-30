@@ -21,9 +21,15 @@ import (
 	"github.com/netbirdio/netbird/util/embeddedroots"
 )
 
-// Cloudflare's and AdGuard's unfiltered resolvers, reached by address: a name would need a plain lookup first. Two
-// providers, as nothing falls back to the network's DNS. A variable for tests.
-var resolvers = []string{"https://1.1.1.1/dns-query", "https://1.0.0.1/dns-query", "https://94.140.14.140/dns-query"}
+// Unfiltered resolvers of four providers, reached by address (a name would need a plain lookup first), in the order they
+// are asked: one provider first from each, so a network that blocks a provider costs one step. A variable for tests.
+var resolvers = []string{
+	"https://1.1.1.1/dns-query", "https://9.9.9.9/dns-query", "https://94.140.14.140/dns-query", "https://8.8.8.8/dns-query",
+	"https://1.0.0.1/dns-query", "https://149.112.112.112/dns-query", "https://8.8.4.4/dns-query",
+}
+
+// nextAfter is how long a resolver has before the next one is asked as well.
+var nextAfter = 300 * time.Millisecond
 
 // For tests: the resolvers' roots.
 var dohRoots *x509.CertPool
@@ -63,7 +69,8 @@ func client(dial DialFunc, keep bool) *http.Client {
 	return &http.Client{Timeout: 10 * time.Second, Transport: t}
 }
 
-// Lookup gives host's addresses and ECH key, cached by their TTL (at least 60 s).
+// Lookup gives host's addresses and ECH key, cached by their TTL (at least 60 s). With no resolver answering, it gives
+// the last good answer kept on disk.
 func Lookup(ctx context.Context, dial DialFunc, host string) (Entry, error) {
 	mu.Lock()
 	e, ok := cache[host]
@@ -71,16 +78,29 @@ func Lookup(ctx context.Context, dial DialFunc, host string) (Entry, error) {
 	if ok && time.Now().Before(e.until) {
 		return e, nil
 	}
-	return entryOf(host, askAll(ctx, dial, host, []uint16{dns.TypeHTTPS, dns.TypeA, dns.TypeAAAA}))
+	e, err := entryOf(host, askAll(ctx, dial, host, []uint16{dns.TypeHTTPS, dns.TypeA, dns.TypeAAAA}))
+	if err != nil {
+		if k, ok := keptEntryOf(host); ok {
+			mu.Lock()
+			cache[host] = k
+			mu.Unlock()
+			return k, nil
+		}
+	}
+	return e, err
 }
 
 // SetKey keeps the key a server sent back for host in place of the published one.
 func SetKey(host string, key []byte) {
 	mu.Lock()
-	defer mu.Unlock()
-	if e, ok := cache[host]; ok {
+	e, ok := cache[host]
+	if ok {
 		e.ECH = key
 		cache[host] = e
+	}
+	mu.Unlock()
+	if ok {
+		keep(host, e)
 	}
 }
 
@@ -121,6 +141,7 @@ func entryOf(host string, results []result) (Entry, error) {
 		mu.Lock()
 		cache[host] = e
 		mu.Unlock()
+		keep(host, e)
 	}
 	return e, nil
 }
@@ -183,8 +204,9 @@ func Resolve(ctx context.Context, dial DialFunc, m *dns.Msg) (*dns.Msg, error) {
 	return first(ctx, client(dial, false), m)
 }
 
-// first asks every resolver at once, because a network can block one of them and waiting it out would cost the
-// client's whole timeout. A SERVFAIL or REFUSED counts as no answer while another resolver may still give one.
+// first asks the resolvers in turn: the next joins when one fails, or after nextAfter without an answer, so a blocked
+// resolver costs that much and not the client's whole timeout, and a working network asks one. A SERVFAIL or REFUSED
+// counts as no answer while another resolver may still give one.
 func first(ctx context.Context, c *http.Client, m *dns.Msg) (*dns.Msg, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -193,7 +215,10 @@ func first(ctx context.Context, c *http.Client, m *dns.Msg) (*dns.Msg, error) {
 		err error
 	}
 	answers := make(chan answer, len(resolvers))
-	for _, url := range resolvers {
+	asked := 0
+	ask := func() {
+		url := resolvers[asked]
+		asked++
 		go func() {
 			r, err := Exchange(ctx, c, url, m)
 			if err == nil && r.Rcode != dns.RcodeSuccess && r.Rcode != dns.RcodeNameError {
@@ -202,13 +227,28 @@ func first(ctx context.Context, c *http.Client, m *dns.Msg) (*dns.Msg, error) {
 			answers <- answer{r, err}
 		}()
 	}
+	ask()
+	tick := time.NewTicker(nextAfter)
+	defer tick.Stop()
 	var last error
-	for range resolvers {
-		a := <-answers
-		if a.err == nil {
-			return a.r, nil
+	for waiting := 1; waiting > 0; {
+		select {
+		case a := <-answers:
+			waiting--
+			if a.err == nil {
+				return a.r, nil
+			}
+			last = a.err
+			if asked < len(resolvers) {
+				ask()
+				waiting++
+			}
+		case <-tick.C:
+			if asked < len(resolvers) {
+				ask()
+				waiting++
+			}
 		}
-		last = a.err
 	}
 	return nil, fmt.Errorf("dns over https for %s: %w", questionName(m), last)
 }
