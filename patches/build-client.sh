@@ -41,6 +41,8 @@ trap cleanup EXIT
 [ -z "$(git -C "$wt" status --porcelain)" ] || { echo "worktree is not clean" >&2; exit 1; }
 apply_patches "$pdir" "$list" exit netbird "$wt"
 apply_patches "$pdir" "$list" exit wireguard "$wgwt"
+# Hopper's own packages the exit client compiles (DNS over HTTPS, ECH), beside the patches.
+mkdir -p "$wt/hopper" && copy_new_files "$shared/hopper" "$wt/hopper"
 git -C "$wt" diff --stat
 
 maybenot_build "$wgwt" x86_64-unknown-linux-gnu target linux_amd64

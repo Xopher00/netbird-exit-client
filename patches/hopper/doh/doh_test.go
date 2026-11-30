@@ -7,8 +7,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
 )
@@ -81,6 +84,61 @@ func TestExchangeKeepsNXDOMAINAndTheID(t *testing.T) {
 	r, err := Exchange(context.Background(), client(plain, true), resolvers[0], m)
 	if err != nil || r.Rcode != dns.RcodeNameError || r.Id != 4242 {
 		t.Fatalf("got %v, %v", r, err)
+	}
+}
+
+// A name looked up once is still reached when every resolver fails later, as on a network that blocks them, with
+// its key; a key a server sent back is what is kept.
+func TestKeptAnswerServesWhenResolversFail(t *testing.T) {
+	fakeResolver(t, []byte{1, 2, 3})
+	t.Setenv(EnvKept, filepath.Join(t.TempDir(), "doh.json"))
+	if _, err := Lookup(context.Background(), plain, "own.example"); err != nil {
+		t.Fatal(err)
+	}
+	SetKey("own.example", []byte{9})
+	resolvers = []string{"https://127.0.0.1:1/dns-query"}
+	mu.Lock()
+	cache = map[string]Entry{}
+	mu.Unlock()
+	e, err := Lookup(context.Background(), plain, "own.example")
+	if err != nil || len(e.IPs) != 1 || e.IPs[0] != "127.0.0.1" || string(e.ECH) != "\x09" {
+		t.Fatalf("want the kept answer with the server's key, got %+v, %v", e, err)
+	}
+	if _, err := Lookup(context.Background(), plain, "never.example"); err == nil {
+		t.Fatal("a name never looked up has no kept answer")
+	}
+}
+
+// One resolver is asked while it answers in time; a silent one is joined by the next after nextAfter.
+func TestResolversAskedInTurn(t *testing.T) {
+	fakeResolver(t, nil)
+	answering := resolvers[0]
+	var silentHits atomic.Int32
+	silent := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		silentHits.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body) // the server sees the client leave only once the body is read
+		<-r.Context().Done()
+	}))
+	t.Cleanup(silent.Close)
+	dohRoots.AddCert(silent.Certificate())
+	old := nextAfter
+	nextAfter = 50 * time.Millisecond
+	t.Cleanup(func() { nextAfter = old })
+	m := new(dns.Msg)
+	m.SetQuestion("any.example.", dns.TypeA)
+
+	resolvers = []string{answering, silent.URL + "/dns-query"}
+	if _, err := Resolve(context.Background(), plain, m); err != nil || silentHits.Load() != 0 {
+		t.Fatalf("an answer from the first should ask no other: err %v, second asked %d times", err, silentHits.Load())
+	}
+
+	resolvers = []string{silent.URL + "/dns-query", answering}
+	start := time.Now()
+	if _, err := Resolve(context.Background(), plain, m); err != nil {
+		t.Fatalf("the second should answer: %v", err)
+	}
+	if took := time.Since(start); took < nextAfter || took > 2*time.Second {
+		t.Fatalf("the second joined after %v, want after %v and well before the timeout", took, nextAfter)
 	}
 }
 

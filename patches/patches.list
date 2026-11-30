@@ -1,4 +1,5 @@
-# Hopper's NetBird patches, in apply order (later ones build on earlier ones).
+# Hopper's patches to NetBird, wireguard-go and Xray. Each is hook lines in upstream's files and applies to untouched
+# upstream by itself (check.sh tries each alone); Hopper's code they call is in whole files (ARCHITECTURE.md).
 # Second word on: phone = the app's library (app/scripts/build-engine.sh), exit = the exit servers' client
 # (exit-server/scripts/build.sh, copied to the public repo by publish.sh).
 # A line with "wireguard" applies to the wireguard-go checkout instead of NetBird, and a line with "xray"
@@ -6,11 +7,9 @@
 
 # gRPC to Management and Signal: with NB_GRPC_WEBSOCKET=true it rides the self-hosted server's WebSocket wrapper, for hosts behind a proxy that does not pass gRPC; and the reconnect wait is capped at 30 s, down from 120 s, so a client reaches a server soon after it wakes.
 netbird-grpc-websocket.patch phone exit
-# Padding, NetBird's half: with NB_DAITA=client or server, each peer update switches on this end's half of a generated defense; peer byte counts leave out the dummy packets. The machinery is wireguard-padding.patch.
-netbird-padding.patch phone exit
-# No name goes to a network's own DNS: the client's connections, NetBird's cache of its server names and, on the phone, the lookups forwarded to the nameservers go over DNS over HTTPS (client/net/doh). A connection uses ECH when the name publishes a key (client/net/ech); the hosts in NB_ECH_HOST must, or are refused. The app sets NB_RELAY_TRANSPORT=ws so the relay never uses QUIC.
-netbird-ech.patch phone exit
+# No name goes to a network's own DNS: the client's connections and NetBird's cache of its server names go over DNS over HTTPS (netbird-patches/hopper/doh). A connection uses ECH when the name publishes a key (hopper/ech); the hosts in NB_ECH_HOST must, or are refused. The app sets NB_RELAY_TRANSPORT=ws so the relay never uses QUIC.
+netbird-private-names.patch phone exit
 # The answer goes out before ICE candidates, and each new ICE agent gets the remote candidates of the last 5 s, so a direct link can form in the first round instead of after minutes on the relay. Drop this once upstream fixes it (netbirdio/netbird discussion 8443; still unfixed in v0.82.1).
 netbird-ice-first-round.patch phone exit
-# Padding, wireguard-go's half: Mullvad's DAITA ported to the batched send path, for machines that only send padding. A compiled-in set of generated defenses, chosen by the two public keys so both ends agree; dummies take the sizes of the peer's recent real packets; real packets keep their sizes. Built with Rust maybenot-ffi.
+# Padding: Mullvad's DAITA ported to wireguard-go's batched send path, for machines that only send padding. With NB_DAITA=client or server, each peer update switches on this end's half of a compiled-in generated defense, chosen by the two public keys so both ends agree; dummies take the sizes of the peer's recent real packets; real packets keep their sizes; a peer's byte counts leave out the dummies. Built with Rust maybenot-ffi.
 wireguard-padding.patch wireguard phone exit

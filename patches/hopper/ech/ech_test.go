@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/netbirdio/netbird/client/net/doh"
+	"github.com/netbirdio/netbird/hopper/doh"
 )
 
 // echConfig builds one ECHConfig (draft-ietf-tls-esni-18): DHKEM(X25519), HKDF-SHA256, AES-128-GCM.
@@ -72,7 +72,11 @@ func target(t *testing.T, keys []tls.EncryptedClientHelloKey) (addr string, pool
 func dial(t *testing.T, addr string, pool *x509.CertPool, required bool) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	return DialTLS(ctx, (&net.Dialer{}).DialContext, addr, "", &tls.Config{RootCAs: pool}, required)
+	t.Setenv(EnvHost, "")
+	if required {
+		t.Setenv(EnvHost, "example.com")
+	}
+	return DialTLS(ctx, (&net.Dialer{}).DialContext, addr, "", &tls.Config{RootCAs: pool})
 }
 
 // A published key is used for any host, not only Hopper's own.

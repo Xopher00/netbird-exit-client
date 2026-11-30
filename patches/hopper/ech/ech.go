@@ -12,7 +12,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/netbirdio/netbird/client/net/doh"
+	"github.com/netbirdio/netbird/hopper/doh"
 )
 
 const EnvHost = "NB_ECH_HOST"
@@ -36,18 +36,13 @@ func On(host string) bool {
 // regardless of the address dialled.
 func TLSDialer(dial doh.DialFunc, name string, base *tls.Config) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, _, addr string) (net.Conn, error) {
-		host, _, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, err
-		}
-		server := cmp.Or(name, host)
-		return DialTLS(ctx, dial, addr, server, base, On(server) || On(host))
+		return DialTLS(ctx, dial, addr, name, base)
 	}
 }
 
-// DialTLS connects to addr with TLS for name, at an address from DNS over HTTPS unless addr already holds one, and with
-// ECH when name publishes a key. required refuses a name without a key, so it is never sent in clear.
-func DialTLS(ctx context.Context, dial doh.DialFunc, addr, name string, base *tls.Config, required bool) (net.Conn, error) {
+// DialTLS connects to addr with TLS for name (addr's host when empty), with ECH when name publishes a key. A name in
+// NB_ECH_HOST without a key is refused, so it is never sent in clear.
+func DialTLS(ctx context.Context, dial doh.DialFunc, addr, name string, base *tls.Config) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
@@ -56,7 +51,7 @@ func DialTLS(ctx context.Context, dial doh.DialFunc, addr, name string, base *tl
 	// An address as the name has nothing to look up, and TLS sends no name for it.
 	var e doh.Entry
 	if net.ParseIP(name) == nil {
-		if e, err = keyed(ctx, dial, name, required); err != nil {
+		if e, err = keyed(ctx, dial, name, On(name) || On(host)); err != nil {
 			return nil, err
 		}
 	}
@@ -66,17 +61,26 @@ func DialTLS(ctx context.Context, dial doh.DialFunc, addr, name string, base *tl
 	if literal {
 		e.IPs = []string{host}
 	}
-	conn, err := handshake(ctx, dial, name, port, e, base)
-	// A server whose key changed answers with the new one; one retry with it.
-	var rejected *tls.ECHRejectionError
-	if errors.As(err, &rejected) && len(rejected.RetryConfigList) > 0 {
-		e.ECH = rejected.RetryConfigList
-		if !literal {
-			doh.SetKey(name, e.ECH)
+	// Go fails a handshake whose ECH the server rejects; a server whose key changed sends the new one with that
+	// refusal, and the same address is tried once with it.
+	last := errors.New("no address")
+	for _, ip := range e.IPs {
+		addr := net.JoinHostPort(ip, port)
+		c, err := attempt(ctx, dial, addr, tlsConfig(base, name, e.ECH))
+		var rejected *tls.ECHRejectionError
+		if errors.As(err, &rejected) && len(rejected.RetryConfigList) > 0 {
+			e.ECH = rejected.RetryConfigList
+			if !literal {
+				doh.SetKey(name, e.ECH)
+			}
+			c, err = attempt(ctx, dial, addr, tlsConfig(base, name, e.ECH))
 		}
-		conn, err = handshake(ctx, dial, name, port, e, base)
+		if err == nil {
+			return c, nil
+		}
+		last = fmt.Errorf("tls handshake with %s at %s: %w", name, ip, err)
 	}
-	return conn, err
+	return nil, fmt.Errorf("connect %s: %w", name, last)
 }
 
 // keyed looks name up; for a required name, a missing key or a failed key lookup refuses before any connection.
@@ -93,33 +97,18 @@ func keyed(ctx context.Context, dial doh.DialFunc, name string, required bool) (
 	return e, nil
 }
 
-func handshake(ctx context.Context, dial doh.DialFunc, name, port string, e doh.Entry, base *tls.Config) (net.Conn, error) {
-	var last error
-	for _, ip := range e.IPs {
-		raw, err := dial(ctx, "tcp", net.JoinHostPort(ip, port))
-		if err != nil {
-			last = err
-			continue
-		}
-		c := tls.Client(raw, tlsConfig(base, name, e.ECH))
-		if err = c.HandshakeContext(ctx); err == nil {
-			// Go fails a rejected ECH handshake itself; this guards that behaviour.
-			if len(e.ECH) == 0 || c.ConnectionState().ECHAccepted {
-				return c, nil
-			}
-			err = fmt.Errorf("ech not accepted by %s", name)
-		}
+// attempt dials addr and completes the TLS handshake, closing the socket when it fails.
+func attempt(ctx context.Context, dial doh.DialFunc, addr string, cfg *tls.Config) (net.Conn, error) {
+	raw, err := dial(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	c := tls.Client(raw, cfg)
+	if err := c.HandshakeContext(ctx); err != nil {
 		_ = raw.Close()
-		var rejected *tls.ECHRejectionError
-		if errors.As(err, &rejected) {
-			return nil, err
-		}
-		last = fmt.Errorf("tls handshake with %s at %s: %w", name, ip, err)
+		return nil, err
 	}
-	if last == nil {
-		last = errors.New("no address")
-	}
-	return nil, fmt.Errorf("connect %s: %w", name, last)
+	return c, nil
 }
 
 // tlsConfig is base for name, with ECH, which needs TLS 1.3, when a key is given.

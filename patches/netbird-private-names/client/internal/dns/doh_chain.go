@@ -6,7 +6,7 @@ import (
 	"github.com/miekg/dns"
 
 	nbnet "github.com/netbirdio/netbird/client/net"
-	"github.com/netbirdio/netbird/client/net/doh"
+	"github.com/netbirdio/netbird/hopper/doh"
 )
 
 // dohChain answers the cache of NetBird's own server names over DNS over HTTPS, on NetBird's own sockets. Through the

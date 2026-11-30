@@ -28,10 +28,10 @@ index 654e3215..9e629ccf 100644
  			h.log.Infof("received answer, running version %s, remote WireGuard listen port %d, session id: %s, remote ICE supported: %t, relay server: %s, relay IP: %s", remoteOfferAnswer.Version, remoteOfferAnswer.WgListenPort, remoteOfferAnswer.SessionIDString(), remoteOfferAnswer.hasICECredentials(), remoteOfferAnswer.RelaySrvAddress, remoteOfferAnswer.RelaySrvIP)
  
 diff --git a/client/internal/peer/worker_ice.go b/client/internal/peer/worker_ice.go
-index 03ae1981..fbd7cc51 100644
+index 03ae1981..64f6d157 100644
 --- a/client/internal/peer/worker_ice.go
 +++ b/client/internal/peer/worker_ice.go
-@@ -86,10 +86,27 @@ type WorkerICE struct {
+@@ -86,6 +86,9 @@ type WorkerICE struct {
  	// portForwardAttempted tracks if we've already tried port forwarding this session
  	portForwardAttempted bool
  
@@ -41,25 +41,7 @@ index 03ae1981..fbd7cc51 100644
  	// dialFunc, when non-nil, replaces agentDial in connect(). Only for tests.
  	dialFunc func(ctx context.Context, agent *icemaker.ThreadSafeAgent, remoteOfferAnswer *OfferAnswer) (net.Conn, error)
  }
- 
-+// Candidates travel on the signal stream while offers and answers are handled on the handshaker's goroutine, so a
-+// remote candidate can arrive before its agent exists, or while the agent it is about to replace still runs. Each
-+// new agent gets the candidates of the last few seconds; one from an abandoned round only adds a pair that fails.
-+const (
-+	recentCandidateTTL  = 5 * time.Second
-+	maxRecentCandidates = 64
-+)
-+
-+type recentCandidate struct {
-+	candidate ice.Candidate
-+	received  time.Time
-+	used      bool
-+}
-+
- func NewWorkerICE(ctx context.Context, log *log.Entry, config ConnConfig, conn *Conn, signaler *Signaler, ifaceDiscover stdnet.ExternalIFaceDiscover, statusRecorder *Status, hasRelayOnLocally bool) (*WorkerICE, error) {
- 	sessionID, err := NewICESessionID()
- 	if err != nil {
-@@ -166,6 +183,7 @@ func (w *WorkerICE) OnNewOffer(remoteOfferAnswer *OfferAnswer) {
+@@ -166,6 +169,7 @@ func (w *WorkerICE) OnNewOffer(remoteOfferAnswer *OfferAnswer) {
  	w.agent = agent
  	w.agentDialerCancel = dialerCancel
  	w.agentConnecting = true
@@ -67,7 +49,7 @@ index 03ae1981..fbd7cc51 100644
  	if remoteOfferAnswer.SessionID != nil {
  		w.remoteSessionID = *remoteOfferAnswer.SessionID
  	} else {
-@@ -182,12 +200,58 @@ func (w *WorkerICE) OnRemoteCandidate(candidate ice.Candidate, haRoutes route.HA
+@@ -182,12 +186,17 @@ func (w *WorkerICE) OnRemoteCandidate(candidate ice.Candidate, haRoutes route.HA
  	w.muxAgent.Lock()
  	defer w.muxAgent.Unlock()
  	w.log.Debugf("OnRemoteCandidate from peer %s -> %s", w.config.Key, candidate.String())
@@ -82,53 +64,12 @@ index 03ae1981..fbd7cc51 100644
 +	w.addRemoteCandidate(w.agent, candidate)
 +}
 +
-+// pruneRecentCandidates drops expired entries. Caller must hold muxAgent.
-+func (w *WorkerICE) pruneRecentCandidates() {
-+	now := time.Now()
-+	kept := w.recentCandidates[:0]
-+	unused := 0
-+	for _, r := range w.recentCandidates {
-+		switch {
-+		case now.Sub(r.received) <= recentCandidateTTL:
-+			kept = append(kept, r)
-+		case !r.used:
-+			unused++
-+		}
-+	}
-+	w.recentCandidates = kept
-+	if unused > 0 {
-+		w.log.Infof("dropped %d remote candidates that no ICE agent received within %s", unused, recentCandidateTTL)
-+	}
-+}
-+
-+// keepRecentCandidate stores the candidate; when full, the oldest goes. Caller must hold muxAgent.
-+func (w *WorkerICE) keepRecentCandidate(candidate ice.Candidate, used bool) {
-+	w.pruneRecentCandidates()
-+	if len(w.recentCandidates) == maxRecentCandidates {
-+		w.log.Debugf("more than %d remote candidates in %s, dropping the oldest", maxRecentCandidates, recentCandidateTTL)
-+		w.recentCandidates = append(w.recentCandidates[:0], w.recentCandidates[1:]...)
-+	}
-+	w.recentCandidates = append(w.recentCandidates, recentCandidate{candidate: candidate, received: time.Now(), used: used})
-+}
-+
-+// addRecentCandidates gives a new agent the remote candidates that are still fresh. Caller must hold muxAgent.
-+func (w *WorkerICE) addRecentCandidates(agent *icemaker.ThreadSafeAgent) {
-+	w.pruneRecentCandidates()
-+	for i := range w.recentCandidates {
-+		w.addRemoteCandidate(agent, w.recentCandidates[i].candidate)
-+		w.recentCandidates[i].used = true
-+	}
-+	if n := len(w.recentCandidates); n > 0 {
-+		w.log.Infof("gave the new ICE agent %d remote candidates received in the last %s", n, recentCandidateTTL)
-+	}
-+}
-+
 +func (w *WorkerICE) addRemoteCandidate(agent *icemaker.ThreadSafeAgent, candidate ice.Candidate) {
 +	if err := agent.AddRemoteCandidate(candidate); err != nil {
  		w.log.Errorf("error while handling remote candidate")
  		return
  	}
-@@ -201,7 +265,7 @@ func (w *WorkerICE) OnRemoteCandidate(candidate ice.Candidate, haRoutes route.HA
+@@ -201,7 +210,7 @@ func (w *WorkerICE) OnRemoteCandidate(candidate ice.Candidate, haRoutes route.HA
  			return
  		}
  
@@ -137,7 +78,7 @@ index 03ae1981..fbd7cc51 100644
  			w.log.Errorf("error while handling remote candidate")
  			return
  		}
-@@ -232,6 +296,7 @@ func (w *WorkerICE) Close() {
+@@ -232,6 +241,7 @@ func (w *WorkerICE) Close() {
  			w.log.Warnf("failed to close ICE agent: %s", err)
  		}
  	}

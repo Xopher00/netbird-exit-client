@@ -1,0 +1,42 @@
+diff --git a/client/internal/dns/server.go b/client/internal/dns/server.go
+index 3af91279..f966a357 100644
+--- a/client/internal/dns/server.go
++++ b/client/internal/dns/server.go
+@@ -284,7 +284,7 @@ func newDefaultServer(
+ 	ctx, stop := context.WithCancel(ctx)
+ 
+ 	mgmtCacheResolver := mgmt.NewResolver()
+-	mgmtCacheResolver.SetChainResolver(handlerChain, PriorityUpstream)
++	mgmtCacheResolver.SetChainResolver(dohChain{}, PriorityUpstream)
+ 
+ 	defaultServer := &DefaultServer{
+ 		ctx:               ctx,
+diff --git a/shared/relay/client/dialer/ws/ws.go b/shared/relay/client/dialer/ws/ws.go
+index 6b310b73..c9bde70e 100644
+--- a/shared/relay/client/dialer/ws/ws.go
++++ b/shared/relay/client/dialer/ws/ws.go
+@@ -14,6 +14,7 @@ import (
+ 	log "github.com/sirupsen/logrus"
+ 
+ 	nbnet "github.com/netbirdio/netbird/client/net"
++	"github.com/netbirdio/netbird/hopper/ech"
+ 	"github.com/netbirdio/netbird/shared/relay"
+ 	"github.com/netbirdio/netbird/util/embeddedroots"
+ )
+@@ -104,6 +105,16 @@ func httpClientNbDialer(serverName string, underlyingOut *net.Conn) *http.Client
+ 		},
+ 	}
+ 
++	// The name path passes no serverName, so the dialer decides from the host, as the gRPC WebSocket's does.
++	tlsDial := ech.TLSDialer(customDialer.DialContext, serverName, &tls.Config{RootCAs: certPool, NextProtos: []string{"http/1.1"}})
++	customTransport.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
++		c, err := tlsDial(ctx, network, addr)
++		if err == nil && underlyingOut != nil {
++			*underlyingOut = c
++		}
++		return c, err
++	}
++
+ 	return &http.Client{
+ 		Transport: customTransport,
+ 	}
