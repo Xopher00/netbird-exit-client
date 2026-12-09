@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# The exit servers' NetBird client: v0.82.0 plus the WebSocket patch and the 30 s reconnect cap (stock gRPC cannot pass Cloudflare; netbird-grpc-websocket.patch) and
+# The exit servers' NetBird client: NB_VERSION plus the WebSocket patch and the 30 s reconnect cap (stock gRPC cannot pass Cloudflare; netbird-grpc-websocket.patch) and
 # Maybenot padding (off unless NB_DAITA=server; Hopper's app/engine/DESIGN.md), and ECH to the
 # host in NB_ECH_HOST, and the ICE first-round fix (netbird-ice-first-round.patch).
-# Output: build/netbird-0.82.0-hopper.gz and build/SHA256SUMS, for publish.sh.
+# Output: build/netbird-<version>-hopper.gz and build/SHA256SUMS, for publish.sh.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)

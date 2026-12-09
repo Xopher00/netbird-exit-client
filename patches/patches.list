@@ -1,15 +1,14 @@
-# Hopper's patches to NetBird, wireguard-go and Xray. Each is hook lines in upstream's files and applies to untouched
+# Hopper's patches to NetBird and wireguard-go. Each is hook lines in upstream's files and applies to untouched
 # upstream by itself (check.sh tries each alone); Hopper's code they call is in whole files (ARCHITECTURE.md).
 # Second word on: phone = the app's library (app/scripts/build-engine.sh), exit = the exit servers' client
 # (exit-server/scripts/build.sh, copied to the public repo by publish.sh).
-# A line with "wireguard" applies to the wireguard-go checkout instead of NetBird, and a line with "xray"
-# to the Xray-core checkout (phone only; the exit server runs no Xray).
+# A line with "wireguard" applies to the wireguard-go checkout instead of NetBird. Xray runs as upstream ships it.
 
 # gRPC to Management and Signal: with NB_GRPC_WEBSOCKET=true it rides the self-hosted server's WebSocket wrapper, for hosts behind a proxy that does not pass gRPC; and the reconnect wait is capped at 30 s, down from 120 s, so a client reaches a server soon after it wakes.
 netbird-grpc-websocket.patch phone exit
 # No name goes to a network's own DNS: the client's connections and NetBird's cache of its server names go over DNS over HTTPS (netbird-patches/hopper/doh). A connection uses ECH when the name publishes a key (hopper/ech); the hosts in NB_ECH_HOST must, or are refused. The app sets NB_RELAY_TRANSPORT=ws so the relay never uses QUIC.
 netbird-private-names.patch phone exit
-# The answer goes out before ICE candidates, and each new ICE agent gets the remote candidates of the last 5 s, so a direct link can form in the first round instead of after minutes on the relay. Drop this once upstream fixes it (netbirdio/netbird discussion 8443; still unfixed in v0.82.1).
+# Each new ICE agent gets the remote candidates of the last 5 s, so candidates that arrive before the answer are not dropped and a direct link can form in the first round instead of after minutes on the relay. Since v0.85.0 upstream sends the answer before ICE starts; the dropped candidates remain. Drop this once upstream fixes it (netbirdio/netbird discussion 8443, open at v0.85.0).
 netbird-ice-first-round.patch phone exit
 # Padding: Mullvad's DAITA ported to wireguard-go's batched send path, for machines that only send padding. With NB_DAITA=client or server, each peer update switches on this end's half of a compiled-in generated defense, chosen by the two public keys so both ends agree; dummies take the sizes of the peer's recent real packets; real packets keep their sizes; a peer's byte counts leave out the dummies. Built with Rust maybenot-ffi.
 wireguard-padding.patch wireguard phone exit
