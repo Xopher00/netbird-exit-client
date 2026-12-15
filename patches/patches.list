@@ -4,9 +4,9 @@
 # (exit-server/scripts/build.sh, copied to the public repo by publish.sh).
 # wireguard-go and Xray run as upstream ships them.
 
-# gRPC to Management and Signal: with NB_GRPC_WEBSOCKET=true it rides the self-hosted server's WebSocket wrapper, for hosts behind a proxy that does not pass gRPC; and the reconnect wait is capped at 30 s, down from 120 s, so a client reaches a server soon after it wakes.
+# gRPC to Management and Signal: with NB_GRPC_WEBSOCKET=true it rides the self-hosted server's WebSocket wrapper, for hosts behind a proxy that does not pass gRPC.
 netbird-grpc-websocket.patch phone exit
-# No name goes to a network's own DNS: the client's connections and NetBird's cache of its server names go over DNS over HTTPS (netbird-patches/hopper/doh). A connection uses ECH when the name publishes a key (hopper/ech); the hosts in NB_ECH_HOST must, or are refused. The app sets NB_RELAY_TRANSPORT=ws so the relay never uses QUIC.
+# No name goes to a network's own DNS: the client's connections, its STUN and TURN lookups and NetBird's cache of its server names go over DNS over HTTPS (netbird-patches/hopper/doh). A connection uses ECH when the name publishes a key (hopper/ech). The app sets NB_RELAY_TRANSPORT=ws so the relay never uses QUIC.
 netbird-private-names.patch phone exit
 # Each new ICE agent gets the remote candidates of the last 5 s, so candidates that arrive before the answer are not dropped and a direct link can form in the first round instead of after minutes on the relay. Since v0.85.0 upstream sends the answer before ICE starts; the dropped candidates remain. Drop this once upstream fixes it (netbirdio/netbird discussion 8443, open at v0.85.0).
 netbird-ice-first-round.patch phone exit

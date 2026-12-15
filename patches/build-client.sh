@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The exit servers' NetBird client: NB_VERSION plus the WebSocket patch and the 30 s reconnect cap (stock gRPC cannot
-# pass Cloudflare; netbird-grpc-websocket.patch), ECH to the host in NB_ECH_HOST, and the ICE first-round fix
+# The exit servers' NetBird client: NB_VERSION plus the WebSocket patch (stock gRPC cannot pass Cloudflare;
+# netbird-grpc-websocket.patch), DNS over HTTPS and ECH (netbird-private-names.patch), and the ICE first-round fix
 # (netbird-ice-first-round.patch).
 # Output: build/netbird-<version>-hopper.gz and build/SHA256SUMS, for publish.sh.
 set -euo pipefail

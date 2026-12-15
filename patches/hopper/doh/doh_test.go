@@ -150,3 +150,25 @@ func TestResolverAnswersOverDoH(t *testing.T) {
 		t.Fatalf("got %v, %v", ips, err)
 	}
 }
+
+func TestResolverStopsWhenItsCallerCancels(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	oldR, oldRoots := resolvers, dohRoots
+	resolvers, dohRoots = []string{srv.URL + "/dns-query"}, pool
+	t.Cleanup(func() { resolvers, dohRoots = oldR, oldRoots })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(100*time.Millisecond, cancel)
+	start := time.Now()
+	if _, err := Resolver(plain).LookupHost(ctx, "hangs.example"); err == nil {
+		t.Fatal("want an error")
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("the lookup ran %v after its caller cancelled", took)
+	}
+}

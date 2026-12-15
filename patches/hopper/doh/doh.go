@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	log "github.com/sirupsen/logrus"
 
 	"github.com/netbirdio/netbird/util/embeddedroots"
 )
@@ -212,10 +213,11 @@ func first(ctx context.Context, c *http.Client, m *dns.Msg) (*dns.Msg, error) {
 	defer cancel()
 	type answer struct {
 		r   *dns.Msg
+		url string
 		err error
 	}
 	answers := make(chan answer, len(resolvers))
-	asked := 0
+	asked, start := 0, time.Now()
 	ask := func() {
 		url := resolvers[asked]
 		asked++
@@ -224,7 +226,7 @@ func first(ctx context.Context, c *http.Client, m *dns.Msg) (*dns.Msg, error) {
 			if err == nil && r.Rcode != dns.RcodeSuccess && r.Rcode != dns.RcodeNameError {
 				err = fmt.Errorf("doh %s: %s", url, dns.RcodeToString[r.Rcode])
 			}
-			answers <- answer{r, err}
+			answers <- answer{r, url, err}
 		}()
 	}
 	ask()
@@ -236,6 +238,7 @@ func first(ctx context.Context, c *http.Client, m *dns.Msg) (*dns.Msg, error) {
 		case a := <-answers:
 			waiting--
 			if a.err == nil {
+				log.Debugf("doh: %s %s answered by %s in %d ms after %d asked", questionName(m), dns.TypeToString[questionType(m)], a.url, time.Since(start).Milliseconds(), asked)
 				return a.r, nil
 			}
 			last = a.err
@@ -250,7 +253,9 @@ func first(ctx context.Context, c *http.Client, m *dns.Msg) (*dns.Msg, error) {
 			}
 		}
 	}
-	return nil, fmt.Errorf("dns over https for %s: %w", questionName(m), last)
+	err := fmt.Errorf("dns over https for %s: %w", questionName(m), last)
+	log.Warnf("doh: %s %s failed after %d ms, %d asked: %v", questionName(m), dns.TypeToString[questionType(m)], time.Since(start).Milliseconds(), asked, err)
+	return nil, err
 }
 
 func questionName(m *dns.Msg) string {
@@ -258,6 +263,13 @@ func questionName(m *dns.Msg) string {
 		return "no question"
 	}
 	return m.Question[0].Name
+}
+
+func questionType(m *dns.Msg) uint16 {
+	if len(m.Question) == 0 {
+		return dns.TypeNone
+	}
+	return m.Question[0].Qtype
 }
 
 // Exchange sends one DNS message to a DNS-over-HTTPS server (RFC 8484, POST) and returns its answer whatever its rcode,
@@ -305,14 +317,15 @@ func (f *Forwarder) Forward(ctx context.Context, server netip.Addr, m *dns.Msg) 
 
 // Resolver is a net.Resolver whose every question goes to the resolvers over DNS over HTTPS, over sockets from dial.
 func Resolver(dial DialFunc) *net.Resolver {
-	return &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
-		return &dohConn{dial: dial}, nil
+	return &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return &dohConn{ctx: ctx, dial: dial}, nil
 	}}
 }
 
 // dohConn is the stream Go's resolver writes a query to and reads its answer from, both with a two-byte length (RFC
 // 1035, 4.2.2): Go uses that framing for any connection that is not a PacketConn.
 type dohConn struct {
+	ctx      context.Context
 	dial     DialFunc
 	in, out  bytes.Buffer
 	deadline time.Time
@@ -334,9 +347,9 @@ func (c *dohConn) Write(b []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(c.ctx)
 	if !c.deadline.IsZero() {
-		ctx, cancel = context.WithDeadline(context.Background(), c.deadline)
+		ctx, cancel = context.WithDeadline(c.ctx, c.deadline)
 	}
 	defer cancel()
 	r, err := Resolve(ctx, c.dial, m)

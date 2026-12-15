@@ -9,12 +9,10 @@ import (
 	"net/http"
 	"os"
 	"runtime"
-	"time"
 
 	"github.com/coder/websocket"
 	log "github.com/sirupsen/logrus"
 	"google.golang.org/grpc"
-	grpcbackoff "google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials/insecure"
 
 	nbnet "github.com/netbirdio/netbird/client/net"
@@ -22,13 +20,6 @@ import (
 	"github.com/netbirdio/netbird/util/embeddedroots"
 	"github.com/netbirdio/netbird/util/wsproxy"
 )
-
-// reconnectParams keeps gRPC's defaults except the wait: its 120 s leaves a client waiting long after a sleeping server
-// wakes. WithConnectParams replaces the dial time too; without MinConnectTimeout a dial gets only the backoff, 1 s at first.
-var reconnectParams = grpc.ConnectParams{
-	Backoff:           grpcbackoff.Config{BaseDelay: time.Second, Multiplier: 1.6, Jitter: 0.2, MaxDelay: 30 * time.Second},
-	MinConnectTimeout: 20 * time.Second,
-}
 
 // withWebSocket carries gRPC inside the server's WebSocket wrapper when NB_GRPC_WEBSOCKET=true, for a proxy that does
 // not pass HTTP/2. Its dialer goes last because gRPC uses the last one, and it takes over the sweeper's job too.
