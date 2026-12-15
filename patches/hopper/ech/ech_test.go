@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -69,55 +68,35 @@ func target(t *testing.T, keys []tls.EncryptedClientHelloKey) (addr string, pool
 	return net.JoinHostPort("example.com", port), pool, conns
 }
 
-func dial(t *testing.T, addr string, pool *x509.CertPool, required bool) (net.Conn, error) {
+func dial(t *testing.T, addr string, pool *x509.CertPool) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	t.Setenv(EnvHost, "")
-	if required {
-		t.Setenv(EnvHost, "example.com")
-	}
 	return DialTLS(ctx, (&net.Dialer{}).DialContext, addr, "", &tls.Config{RootCAs: pool})
 }
 
-// A published key is used for any host, not only Hopper's own.
 func TestAKeyGivesECH(t *testing.T) {
-	for _, required := range []bool{true, false} {
-		config, list, priv := echConfig(t)
-		fakeLookup(t, list)
-		addr, pool, _ := target(t, []tls.EncryptedClientHelloKey{{Config: config, PrivateKey: priv}})
-		c, err := dial(t, addr, pool, required)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !c.(*tls.Conn).ConnectionState().ECHAccepted {
-			t.Fatalf("ECH not used, required %t", required)
-		}
-		c.Close()
+	config, list, priv := echConfig(t)
+	fakeLookup(t, list)
+	addr, pool, _ := target(t, []tls.EncryptedClientHelloKey{{Config: config, PrivateKey: priv}})
+	c, err := dial(t, addr, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if !c.(*tls.Conn).ConnectionState().ECHAccepted {
+		t.Fatal("ECH not used")
 	}
 }
 
-// A host that publishes no key still connects, with plain TLS.
 func TestNoKeyConnectsWithPlainTLS(t *testing.T) {
 	fakeLookup(t, nil)
 	addr, pool, conns := target(t, nil)
-	c, err := dial(t, addr, pool, false)
+	c, err := dial(t, addr, pool)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
 	if c.(*tls.Conn).ConnectionState().ECHAccepted || conns.Load() != 1 {
 		t.Fatal("want one plain TLS connection")
-	}
-}
-
-// Hopper's own hosts are never dialled without a key: the name would be sent in clear.
-func TestNoPublishedKeyRefusesBeforeConnecting(t *testing.T) {
-	fakeLookup(t, nil)
-	addr, pool, conns := target(t, nil)
-	if _, err := dial(t, addr, pool, true); err == nil || !strings.Contains(err.Error(), "publishes no ECH key") {
-		t.Fatalf("want refusal, got %v", err)
-	}
-	if n := conns.Load(); n != 0 {
-		t.Fatalf("the server received %d connections; the name may have been sent", n)
 	}
 }

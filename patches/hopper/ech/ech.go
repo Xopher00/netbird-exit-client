@@ -1,5 +1,4 @@
 // Package ech dials TLS with Encrypted Client Hello whenever the name publishes a key, looked up over DNS over HTTPS.
-// Hopper's own hosts (NB_ECH_HOST, comma-separated) must publish one.
 package ech
 
 import (
@@ -9,28 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
-	"strings"
 
 	"github.com/netbirdio/netbird/hopper/doh"
 )
 
-const EnvHost = "NB_ECH_HOST"
-
 // lookup is doh.Lookup; a variable for tests.
 var lookup = doh.Lookup
-
-// On reports whether connections to host must use ECH.
-func On(host string) bool {
-	host = strings.TrimSuffix(host, ".")
-	for _, want := range strings.Split(os.Getenv(EnvHost), ",") {
-		want = strings.TrimSuffix(strings.TrimSpace(want), ".")
-		if want != "" && strings.EqualFold(want, host) {
-			return true
-		}
-	}
-	return false
-}
 
 // TLSDialer returns a DialTLSContext for an http.Transport. name, when set, is the TLS server name the caller expects
 // regardless of the address dialled.
@@ -40,8 +23,7 @@ func TLSDialer(dial doh.DialFunc, name string, base *tls.Config) func(ctx contex
 	}
 }
 
-// DialTLS connects to addr with TLS for name (addr's host when empty), with ECH when name publishes a key. A name in
-// NB_ECH_HOST without a key is refused, so it is never sent in clear.
+// DialTLS connects to addr with TLS for name (addr's host when empty), with ECH when name publishes a key.
 func DialTLS(ctx context.Context, dial doh.DialFunc, addr, name string, base *tls.Config) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -51,7 +33,7 @@ func DialTLS(ctx context.Context, dial doh.DialFunc, addr, name string, base *tl
 	// An address as the name has nothing to look up, and TLS sends no name for it.
 	var e doh.Entry
 	if net.ParseIP(name) == nil {
-		if e, err = keyed(ctx, dial, name, On(name) || On(host)); err != nil {
+		if e, err = lookup(ctx, dial, name); err != nil {
 			return nil, err
 		}
 	}
@@ -81,20 +63,6 @@ func DialTLS(ctx context.Context, dial doh.DialFunc, addr, name string, base *tl
 		last = fmt.Errorf("tls handshake with %s at %s: %w", name, ip, err)
 	}
 	return nil, fmt.Errorf("connect %s: %w", name, last)
-}
-
-// keyed looks name up; for a required name, a missing key or a failed key lookup refuses before any connection.
-func keyed(ctx context.Context, dial doh.DialFunc, name string, required bool) (doh.Entry, error) {
-	e, err := lookup(ctx, dial, name)
-	switch {
-	case err != nil:
-		return doh.Entry{}, err
-	case required && e.KeyErr != nil:
-		return doh.Entry{}, e.KeyErr
-	case required && len(e.ECH) == 0:
-		return doh.Entry{}, fmt.Errorf("%s publishes no ECH key; refusing a connection that would show its name", name)
-	}
-	return e, nil
 }
 
 // attempt dials addr and completes the TLS handshake, closing the socket when it fails.
