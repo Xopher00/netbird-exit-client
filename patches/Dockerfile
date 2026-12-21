@@ -1,5 +1,6 @@
-# The exit server's image: the client and ethtool on the Alpine its boot script expects, so a machine downloads nothing
-# at start. scripts/publish.sh builds and pushes it; the context holds the built client as `netbird`.
-FROM alpine:3.24
-RUN apk add --no-cache ethtool
+# The exit server's image with the own server: NetBird's client image with Hopper's patched client in place of its own,
+# at the path its entrypoint runs (NETBIRD_BIN). scripts/publish.sh builds it; the context holds the client as `netbird`.
+ARG NB_VERSION
+FROM netbirdio/netbird:${NB_VERSION}
+LABEL org.opencontainers.image.source=https://github.com/Xopher00/netbird-exit-client
 COPY --chmod=755 netbird /usr/local/bin/netbird
