@@ -1,30 +1,37 @@
 # netbird-exit-client
 
 A Linux (amd64) build of the [NetBird](https://github.com/netbirdio/netbird) client for short-lived exit servers.
-It is NetBird v0.81.5 with six patches, in `patches/`:
+It adds small patches to an unmodified NetBird release. `patches/versions.env` names the release and
+`patches/patches.list` lists the patches, each with its reason.
 
-- `netbird-grpc-websocket.patch`: with `NB_GRPC_WEBSOCKET=true`, gRPC to the management and signal servers runs
-  inside the server's WebSocket wrapper, for servers behind proxies that do not pass gRPC.
-- `netbird-daita.patch` and `wireguard-daita.patch`: optional traffic padding (Maybenot, as in Mullvad's DAITA),
-  off unless `NB_DAITA_MACHINES` or `NB_DAITA_FULL_SIZE` is set.
-- `netbird-ech.patch`: connections to the host named in `NB_ECH_HOST` look it up over DNS over HTTPS and use
-  Encrypted Client Hello, or are refused.
-- `netbird-answer-first.patch`: a peer answering an offer sends the answer before its ICE agent starts sending
-  candidates, which the offering peer would otherwise drop, so direct connections form at once
-  ([netbirdio/netbird#8443](https://github.com/netbirdio/netbird/discussions/8443)).
-- `netbird-hold-candidates.patch`: each new ICE agent also gets the remote candidates of the last 5 seconds,
-  so candidates that arrive before their agent exists, or while the agent it replaces still runs, are not lost
-  (same discussion).
+What the patches change:
 
-## Download
+- **gRPC over WebSocket.** With `NB_GRPC_WEBSOCKET=true`, gRPC to the management and signal servers runs inside the
+  server's WebSocket wrapper. Use it for a server behind a proxy that does not pass gRPC.
+- **Private name lookups.** The client looks up its own servers over DNS over HTTPS, not through the network's DNS.
+  It uses Encrypted Client Hello when a server's name publishes a key.
+- **Faster direct connections.** A new ICE agent also gets the remote candidates of the last 5 seconds, so candidates
+  that arrive early are not lost ([netbirdio/netbird#8443](https://github.com/netbirdio/netbird/discussions/8443)).
 
-Each release holds one file, `netbird-0.81.5-hopper.gz` (gzip). The release tag is the NetBird version and the first
-8 characters of the file's SHA-256. Check the whole checksum, listed in the release notes, before running it.
+This repository is generated from a private project, which writes `patches/` and `MODULES.txt` at each publish.
+
+## Use
+
+The client is published as a container image: NetBird's own image with the patched client in its place.
+
+```
+docker pull ghcr.io/xopher00/netbird-exit-client:<tag>
+```
+
+The [package page](https://github.com/Xopher00/netbird-exit-client/pkgs/container/netbird-exit-client) lists the tags.
+A tag is the NetBird version and the first 8 characters of the SHA-256 of the compressed client.
+The files under Releases are from before the image existed, and no new ones are added.
 
 ## Build
 
-`patches/build-client.sh` is the script that builds the release file: a static cgo build (`-tags "daita netgo
-osusergo"`) of `./client` with the patches applied to NetBird v0.81.5 and to the wireguard-go commit it pins.
+`patches/build-client.sh` clones NetBird, applies the patches and builds a static program without cgo. It needs Go 1.26.
+Set `GO_ROOT` to the folder of your Go installation, and `NB_SRC` to an existing NetBird clone if you have one.
+`patches/Dockerfile` makes the image from the result.
 
 ## Licence
 
